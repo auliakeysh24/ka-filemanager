@@ -4,19 +4,23 @@ package com.ka.filemanager
 import android.app.Activity
 import android.content.Intent
 import android.graphics.Color
-import android.net.Uri
 import android.os.Bundle
-import android.view.Gravity
-import android.view.View
 import android.widget.*
 import androidx.documentfile.provider.DocumentFile
+import java.io.IOException
 
 class MainActivity : Activity() {
 
     private lateinit var root: LinearLayout
     private var currentFolder: DocumentFile? = null
     private var rootFolder: DocumentFile? = null
+
+    private var pendingSource: DocumentFile? = null
+    private var pendingAction: String? = null
+
     private val requestFolder = 100
+    private val requestDestination = 101
+
     private val bg = Color.rgb(21, 25, 35)
     private val cardColor = Color.rgb(36, 43, 58)
     private val accent = Color.rgb(157, 175, 255)
@@ -55,7 +59,8 @@ class MainActivity : Activity() {
         }
 
         addCard("Search Files", "Search in the selected folder") {
-            if (currentFolder == null) chooseFolder() else searchFiles()
+            if (currentFolder == null) chooseFolder()
+            else searchFiles()
         }
 
         addCard("Open Storage", "Choose a folder to start browsing") {
@@ -107,6 +112,14 @@ class MainActivity : Activity() {
         startActivityForResult(intent, requestFolder)
     }
 
+    private fun chooseDestination(source: DocumentFile, action: String) {
+        pendingSource = source
+        pendingAction = action
+
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
+        startActivityForResult(intent, requestDestination)
+    }
+
     @Deprecated("Deprecated by Android, retained for compatibility")
     override fun onActivityResult(
         requestCode: Int,
@@ -115,18 +128,44 @@ class MainActivity : Activity() {
     ) {
         super.onActivityResult(requestCode, resultCode, data)
 
-        if (requestCode == requestFolder && resultCode == RESULT_OK) {
-            val uri = data?.data ?: return
+        if (resultCode != RESULT_OK || data?.data == null) return
 
-            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or
+        val uri = data.data!!
+        val flags = data.flags and (
+            Intent.FLAG_GRANT_READ_URI_PERMISSION or
                 Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            )
 
+        try {
             contentResolver.takePersistableUriPermission(uri, flags)
+        } catch (_: SecurityException) {
+            Toast.makeText(
+                this,
+                "Storage permission unavailable",
+                Toast.LENGTH_SHORT
+            ).show()
+            return
+        }
 
-            rootFolder = DocumentFile.fromTreeUri(this, uri)
-            currentFolder = rootFolder
+        when (requestCode) {
+            requestFolder -> {
+                rootFolder = DocumentFile.fromTreeUri(this, uri)
+                currentFolder = rootFolder
+                showFiles()
+            }
 
-            showFiles()
+            requestDestination -> {
+                val destination = DocumentFile.fromTreeUri(this, uri)
+                val source = pendingSource
+                val action = pendingAction
+
+                if (destination != null && source != null && action != null) {
+                    performTransfer(source, destination, action)
+                }
+
+                pendingSource = null
+                pendingAction = null
+            }
         }
     }
 
@@ -173,6 +212,7 @@ class MainActivity : Activity() {
                 setTextColor(white)
                 setPadding(16, 17, 16, 17)
                 setBackgroundColor(cardColor)
+
                 setOnClickListener {
                     if (file.isDirectory) {
                         currentFolder = file
@@ -181,6 +221,7 @@ class MainActivity : Activity() {
                         openFile(file)
                     }
                 }
+
                 setOnLongClickListener {
                     fileOptions(file)
                     true
@@ -199,33 +240,56 @@ class MainActivity : Activity() {
     private fun openFile(file: DocumentFile) {
         try {
             val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(file.uri, contentResolver.getType(file.uri))
+                setDataAndType(
+                    file.uri,
+                    contentResolver.getType(file.uri)
+                )
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
             startActivity(intent)
         } catch (_: Exception) {
-            Toast.makeText(this, "No app can open this file", Toast.LENGTH_SHORT).show()
+            Toast.makeText(
+                this,
+                "No app can open this file",
+                Toast.LENGTH_SHORT
+            ).show()
         }
     }
 
     private fun fileOptions(file: DocumentFile) {
-        val options = arrayOf("Rename", "Delete", "Cancel")
+        val options = arrayOf(
+            "Copy",
+            "Move",
+            "Rename",
+            "Delete",
+            "Cancel"
+        )
 
         AlertDialog.Builder(this)
             .setTitle(file.name ?: "File options")
             .setItems(options) { _, which ->
                 when (which) {
-                    0 -> rename(file)
-                    1 -> AlertDialog.Builder(this)
-                        .setMessage("Delete this item?")
-                        .setPositiveButton("Delete") { _, _ ->
-                            if (file.delete()) showFiles()
-                            else Toast.makeText(this, "Delete failed", Toast.LENGTH_SHORT).show()
-                        }
-                        .setNegativeButton("Cancel", null)
-                        .show()
+                    0 -> chooseDestination(file, "copy")
+                    1 -> chooseDestination(file, "move")
+                    2 -> rename(file)
+                    3 -> confirmDelete(file)
                 }
             }
+            .show()
+    }
+
+    private fun confirmDelete(file: DocumentFile) {
+        AlertDialog.Builder(this)
+            .setMessage("Delete this item?")
+            .setPositiveButton("Delete") { _, _ ->
+                if (file.delete()) {
+                    showFiles()
+                    toast("Deleted successfully")
+                } else {
+                    toast("Delete failed")
+                }
+            }
+            .setNegativeButton("Cancel", null)
             .show()
     }
 
@@ -240,13 +304,160 @@ class MainActivity : Activity() {
             .setView(input)
             .setPositiveButton("Save") { _, _ ->
                 val newName = input.text.toString().trim()
+
                 if (newName.isNotEmpty()) {
-                    if (file.renameTo(newName)) showFiles()
-                    else Toast.makeText(this, "Rename failed", Toast.LENGTH_SHORT).show()
+                    if (file.renameTo(newName)) {
+                        showFiles()
+                        toast("Renamed successfully")
+                    } else {
+                        toast("Rename failed")
+                    }
                 }
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun performTransfer(
+        source: DocumentFile,
+        destination: DocumentFile,
+        action: String
+    ) {
+        if (!source.exists() || !destination.exists()) {
+            toast("Source or destination unavailable")
+            return
+        }
+
+        if (source.uri == destination.uri) {
+            toast("Cannot copy into the same item")
+            return
+        }
+
+        if (source.isDirectory && containsUri(source, destination.uri)) {
+            toast("Cannot copy or move a folder into itself")
+            return
+        }
+
+        if (action == "move" &&
+            source.parentFile?.uri == destination.uri
+        ) {
+            toast("Item is already in this folder")
+            return
+        }
+
+        try {
+            val copied = copyDocument(source, destination)
+
+            if (action == "move") {
+                if (source.delete()) {
+                    toast("Moved successfully")
+                } else {
+                    toast("Copied, but original could not be deleted")
+                }
+            } else {
+                toast("Copied successfully")
+            }
+
+            showFiles()
+
+        } catch (e: Exception) {
+            toast("Transfer failed: ${e.message ?: "Unknown error"}")
+        }
+    }
+
+    private fun copyDocument(
+        source: DocumentFile,
+        destination: DocumentFile
+    ): DocumentFile {
+        val name = source.name ?: "Unnamed"
+
+        if (source.isDirectory) {
+            val newFolder = destination.createDirectory(
+                uniqueName(destination, name, true)
+            ) ?: throw IOException("Cannot create folder")
+
+            try {
+                for (child in source.listFiles()) {
+                    copyDocument(child, newFolder)
+                }
+            } catch (e: Exception) {
+                newFolder.delete()
+                throw e
+            }
+
+            return newFolder
+        }
+
+        val mime = contentResolver.getType(source.uri)
+            ?: "application/octet-stream"
+
+        val newFile = destination.createFile(
+            mime,
+            uniqueName(destination, name, false)
+        ) ?: throw IOException("Cannot create file")
+
+        try {
+            val input = contentResolver.openInputStream(source.uri)
+                ?: throw IOException("Cannot read source file")
+
+            val output = contentResolver.openOutputStream(newFile.uri)
+                ?: throw IOException("Cannot write destination file")
+
+            input.use { inputStream ->
+                output.use { outputStream ->
+                    inputStream.copyTo(outputStream)
+                }
+            }
+        } catch (e: Exception) {
+            newFile.delete()
+            throw e
+        }
+
+        return newFile
+    }
+
+    private fun uniqueName(
+        folder: DocumentFile,
+        originalName: String,
+        isDirectory: Boolean
+    ): String {
+        val existing = folder.listFiles()
+            .mapNotNull { it.name }
+            .toSet()
+
+        if (originalName !in existing) return originalName
+
+        val dot = if (!isDirectory) originalName.lastIndexOf('.') else -1
+
+        val base = if (dot > 0) originalName.substring(0, dot)
+        else originalName
+
+        val extension = if (dot > 0) originalName.substring(dot)
+        else ""
+
+        var number = 1
+        var candidate: String
+
+        do {
+            candidate = "$base ($number)$extension"
+            number++
+        } while (candidate in existing)
+
+        return candidate
+    }
+
+    private fun containsUri(
+        folder: DocumentFile,
+        targetUri: android.net.Uri
+    ): Boolean {
+        if (folder.uri == targetUri) return true
+        if (!folder.isDirectory) return false
+
+        for (child in folder.listFiles()) {
+            if (containsUri(child, targetUri)) return true
+        }
+
+        return false
     }
 
     private fun searchFiles() {
@@ -261,15 +472,18 @@ class MainActivity : Activity() {
             .setPositiveButton("Search") { _, _ ->
                 val query = input.text.toString().trim()
                 val folder = currentFolder ?: return@setPositiveButton
+
                 val matches = folder.listFiles().filter {
                     it.name?.contains(query, ignoreCase = true) == true
                 }
 
                 val names = matches.map { it.name ?: "Unnamed" }
+
                 AlertDialog.Builder(this)
                     .setTitle("Search results")
                     .setItems(names.toTypedArray()) { _, index ->
                         val selected = matches[index]
+
                         if (selected.isDirectory) {
                             currentFolder = selected
                             showFiles()
@@ -282,5 +496,9 @@ class MainActivity : Activity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun toast(message: String) {
+        Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
     }
 }
